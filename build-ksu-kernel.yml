@@ -61,11 +61,18 @@ jobs:
             arch/arm64/configs/vendor/debugfs.config \
             arch/arm64/configs/vendor/xiaomi/sm8250-common.config \
             arch/arm64/configs/vendor/xiaomi/umi.config
-          # KSU：4.19 非 GKI 用 sys_call_table 直改，不依赖 kprobes
+          # KSU：4.19 非 GKI 但内核本身支持 kprobes（HAVE_KPROBES=y、MODULES=y，
+          # KALLSYMS_ALL=y）。syscall-table 模式只替换 execve/execveat/faccessat/
+          # newfstatat，缺少 ksud 启动所需的 init.rc read/fstat 钩子和 init→zygote
+          # 的 ksud 集成；4.19 的 sys_call_table 还是 2MB 段映射，补丁也会失败。
+          # 因此这里开启 KPROBES/KRETPROBES，选用上游完整的 kprobe+tracepoint 模式。
           ./scripts/config --file .config \
             -e KSU \
+            -e KPROBES \
+            -e KRETPROBES \
             -d KSU_MANUAL_HOOK \
-            -e KSU_SYSCALL_TABLE_HOOK
+            -d KSU_SYSCALL_TABLE_HOOK \
+            -e KSU_KPROBES_HOOK
           # 版本串里的 -g6b34d2476532 手工补：KSU 集成会让工作区变脏，
           # 交给 setlocalversion 会多出 -dirty，vendor 模块就拒绝加载了
           ./scripts/config --file .config -d LOCALVERSION_AUTO
@@ -73,7 +80,17 @@ jobs:
             ./scripts/config --file .config -d LTO_CLANG
           fi
           make LLVM=1 olddefconfig
-          grep -E "^CONFIG_(KSU|LOCALVERSION|LTO_CLANG|KALLSYMS_ALL|MODULES)" .config
+          for c in KSU KPROBES KRETPROBES KSU_KPROBES_HOOK; do
+            if ! grep -q "^CONFIG_$c=y" .config; then
+              echo "::error::CONFIG_$c 未启用，KSU kprobe 模式不可用"
+              exit 1
+            fi
+          done
+          if grep -q "^CONFIG_KSU_SYSCALL_TABLE_HOOK=y" .config; then
+            echo "::error::syscall-table 模式与 kprobe 模式互斥，配置有冲突"
+            exit 1
+          fi
+          grep -E "^CONFIG_(KSU|LOCALVERSION|LTO_CLANG|KALLSYMS_ALL|MODULES|KPROBES|KRETPROBES)" .config
 
       - name: 编译 Image
         run: |
