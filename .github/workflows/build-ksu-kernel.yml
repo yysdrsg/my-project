@@ -52,6 +52,42 @@ jobs:
           ls -ld drivers/kernelsu
           grep -n "kernelsu" drivers/Makefile drivers/Kconfig
 
+      - name: 修补内核树（4.19 树内构建兼容）
+        run: |
+          cd kernel
+          python3 - <<'PY'
+          p = 'scripts/Makefile.lib'
+          s = open(p, encoding='utf-8').read()
+          old = """ifeq ($(KBUILD_EXTMOD),)
+          ifneq ($(KBUILD_SRC),)
+
+          _c_flags   += -I $(srctree)/$(src) -I $(objtree)/$(obj)
+          _a_flags   += -I $(srctree)/$(src) -I $(objtree)/$(obj)
+          _cpp_flags += -I $(srctree)/$(src) -I $(objtree)/$(obj)
+          endif
+          endif"""
+          new = """ifeq ($(KBUILD_EXTMOD),)
+          # 树内构建也补上本目录搜索路径；clk-debug.c 的 #include "./trace.h" 需要它
+          _c_flags   += -I $(srctree)/$(src) -I $(objtree)/$(obj)
+          _a_flags   += -I $(srctree)/$(src) -I $(objtree)/$(obj)
+          _cpp_flags += -I $(srctree)/$(src) -I $(objtree)/$(obj)
+          endif"""
+          if old not in s:
+              raise SystemExit("scripts/Makefile.lib: 找不到 KBUILD_SRC 块")
+          s = s.replace(old, new, 1)
+          open(p, 'w', encoding='utf-8').write(s)
+
+          p = 'kernel/gen_kheaders.sh'
+          s = open(p, encoding='utf-8').read()
+          old = 'tar -Jcf $tarfile -C $cpio_dir/ . > /dev/null\n'
+          new = 'tar --warning=no-file-changed -Jcf $tarfile -C $cpio_dir/ . > /dev/null || true\n'
+          if old not in s:
+              raise SystemExit("kernel/gen_kheaders.sh: 找不到 tar 行")
+          s = s.replace(old, new, 1)
+          open(p, 'w', encoding='utf-8').write(s)
+          print("kernel tree patched")
+          PY
+
       - name: 生成配置
         run: |
           cd kernel
