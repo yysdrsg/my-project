@@ -1,0 +1,131 @@
+name: 编译 KSU Next 内核（小米10 / umi / LineageOS 24）
+
+on:
+  workflow_dispatch:
+    inputs:
+      ksu_tag:
+        description: "KernelSU Next 标签（4.19 非 GKI 必须用 legacy 版）"
+        required: true
+        default: "v3.4.0-legacy"
+      disable_lto:
+        description: "关闭 LTO（省内存；runner 内存不够时勾选）"
+        required: false
+        type: boolean
+        default: false
+
+jobs:
+  build:
+    name: 编译 Image
+    runs-on: ubuntu-24.04
+    timeout-minutes: 240
+
+    steps:
+      - name: 安装依赖
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq \
+            bc bison flex libssl-dev libelf-dev make python3 python-is-python3 \
+            git curl zip unzip kmod cpio device-tree-compiler
+
+      - name: 拉取内核源码（锁定 ROM 实际使用的提交）
+        run: |
+          git clone --filter=blob:none --no-tags -b lineage-24.0 \
+            https://github.com/LineageOS/android_kernel_xiaomi_sm8250.git kernel
+          cd kernel
+          git checkout 6b34d2476532
+          echo "HEAD = $(git rev-parse HEAD)"
+
+      - name: 准备 clang r596125（与手机上内核同一版工具链）
+        run: |
+          git clone --depth 1 --filter=blob:none --sparse \
+            https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86 clang
+          cd clang
+          git sparse-checkout set clang-r596125
+          echo "$GITHUB_WORKSPACE/clang/clang-r596125/bin" >> "$GITHUB_PATH"
+          cat clang-r596125/AndroidVersion.txt
+
+      - name: 集成 KernelSU Next
+        run: |
+          cd kernel
+          curl -LSs "https://raw.githubusercontent.com/KernelSU-Next/KernelSU-Next/${{ inputs.ksu_tag }}/kernel/setup.sh" \
+            | bash -s "${{ inputs.ksu_tag }}"
+          ls -ld drivers/kernelsu
+          grep -n "kernelsu" drivers/Makefile drivers/Kconfig
+
+      - name: 生成配置
+        run: |
+          cd kernel
+          export ARCH=arm64
+          make LLVM=1 vendor/kona-perf_defconfig
+          bash ./scripts/kconfig/merge_config.sh -m .config \
+            arch/arm64/configs/vendor/debugfs.config \
+            arch/arm64/configs/vendor/xiaomi/sm8250-common.config \
+            arch/arm64/configs/vendor/xiaomi/umi.config
+          # KSU：4.19 非 GKI 但内核本身支持 kprobes（HAVE_KPROBES=y、MODULES=y，
+          # KALLSYMS_ALL=y）。syscall-table 模式只替换 execve/execveat/faccessat/
+          # newfstatat，缺少 ksud 启动所需的 init.rc read/fstat 钩子和 init→zygote
+          # 的 ksud 集成；4.19 的 sys_call_table 还是 2MB 段映射，补丁也会失败。
+          # 因此这里开启 KPROBES/KRETPROBES，选用上游完整的 kprobe+tracepoint 模式。
+          ./scripts/config --file .config \
+            -e KSU \
+            -e KPROBES \
+            -e KRETPROBES \
+            -d KSU_MANUAL_HOOK \
+            -d KSU_SYSCALL_TABLE_HOOK \
+            -e KSU_KPROBES_HOOK
+          # 版本串里的 -g6b34d2476532 手工补：KSU 集成会让工作区变脏，
+          # 交给 setlocalversion 会多出 -dirty，vendor 模块就拒绝加载了
+          ./scripts/config --file .config -d LOCALVERSION_AUTO
+          if [ "${{ inputs.disable_lto }}" = "true" ]; then
+            ./scripts/config --file .config -d LTO_CLANG
+          fi
+          make LLVM=1 olddefconfig
+          for c in KSU KPROBES KRETPROBES KSU_KPROBES_HOOK; do
+            if ! grep -q "^CONFIG_$c=y" .config; then
+              echo "::error::CONFIG_$c 未启用，KSU kprobe 模式不可用"
+              exit 1
+            fi
+          done
+          if grep -q "^CONFIG_KSU_SYSCALL_TABLE_HOOK=y" .config; then
+            echo "::error::syscall-table 模式与 kprobe 模式互斥，配置有冲突"
+            exit 1
+          fi
+          grep -E "^CONFIG_(KSU|LOCALVERSION|LTO_CLANG|KALLSYMS_ALL|MODULES|KPROBES|KRETPROBES)" .config
+
+      - name: 编译 Image
+        run: |
+          cd kernel
+          # 编译输出写进文件，不走管道：管道被提前关闭时 clang 会报
+          # "LLVM ERROR: IO failure on output stream: Broken pipe" 直接中断构建
+          if ! make ARCH=arm64 LLVM=1 LOCALVERSION="-g6b34d2476532" \
+               -j"$(nproc)" Image > build.log 2>&1; then
+            echo "===== 编译失败：错误行汇总 ====="
+            grep -nE "error:|fatal error|Error [0-9]|undefined reference|No rule to make|not found" build.log | head -40 || true
+            echo "===== 最后 100 行 ====="
+            tail -100 build.log
+            exit 1
+          fi
+          tail -5 build.log
+
+      - name: 校验版本串（必须与手机内核完全一致）
+        run: |
+          cd kernel
+          rel="$(cat include/config/kernel.release)"
+          echo "kernel.release = $rel"
+          if [ "$rel" != "4.19.325-cip136-st20-perf-g6b34d2476532" ]; then
+            echo "::error::版本串与手机不一致，vendor 模块会拒绝加载，不要刷"
+            exit 1
+          fi
+          ls -l arch/arm64/boot/Image
+
+      - name: 上传产物
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: umi-ksu-next-kernel
+          path: |
+            kernel/arch/arm64/boot/Image
+            kernel/.config
+            kernel/include/config/kernel.release
+            kernel/build.log
+          if-no-files-found: warn
