@@ -2,6 +2,9 @@
 # KSU 源码锁定 legacy 分支 465490a2：v3.4.2 管理器对应的最后一个 UAPI 5 提交。
 # 这个提交按 commit count 算出的版本是 33314，这里用 KSU_VERSION_OVERRIDE=33355
 # 和 KSU_VERSION_TAG_OVERRIDE=v3.4.2 对齐 v3.4.2 管理器。
+# 另补一个 legacy 上游没收的竞态修复：zygote64/32 并发 exec 时同一个
+# on_post_fs_data task_work 回调会被入队两次，callback 链表自环导致 init 返回
+# 用户态时死循环（v3.4.2 内核首次启动实测卡死）。改为 atomic_cmpxchg 只入队一次。
 # Makefile.lib 本地头路径、gen_kheaders tar、KSU 的 path_umount/can_umount、
 # fs/internal.h 声明、seccomp.h filter_count 都在“修补内核树”步骤中预先打好，
 # 并由“校验补丁生效”确认，不依赖 KSU Kbuild 在编译后期再改源码。
@@ -178,6 +181,32 @@ jobs:
               s = s.replace(mode, '\tint mode;\n\tatomic_t filter_count;\n', 1)
           write(p, s)
 
+          # 6) KernelSU-Next: close the first_zygote race. Two zygotes (64/32-bit)
+          # can exec concurrently; queueing the same task_work callback twice on
+          # init makes the callback list self-referential and hangs boot.
+          p = 'KernelSU-Next/kernel/runtime/ksud_integration.c'
+          s = open(p, encoding='utf-8', newline='').read()
+          repls = [
+              ('\tstatic bool first_zygote = true;\n',
+               '\tstatic atomic_t first_zygote = ATOMIC_INIT(1);\n'),
+              ('\tif (unlikely(first_zygote && !memcmp(filename->name, app_process,\n',
+               '\tif (unlikely(atomic_read(&first_zygote) && !memcmp(filename->name, app_process,\n'),
+              ('\t\tif (check_argv(*argv, 1, "-Xzygote", buf, sizeof(buf))) {\n',
+               '\t\tif (check_argv(*argv, 1, "-Xzygote", buf, sizeof(buf)) &&\n'
+               '\t\t    atomic_cmpxchg(&first_zygote, 1, 0) == 1) {\n'),
+              ('\t\t\tfirst_zygote = false;\n', ''),
+          ]
+          for old, new in repls:
+              if old not in s:
+                  raise SystemExit('ksud_integration.c: missing ' + repr(old))
+              s = s.replace(old, new, 1)
+          if '#include <linux/atomic.h>' not in s:
+              inc = '#include <linux/rcupdate.h>\n'
+              if inc not in s:
+                  raise SystemExit('ksud_integration.c: rcupdate include not found')
+              s = s.replace(inc, '#include <linux/atomic.h>\n' + inc, 1)
+          open(p, 'w', encoding='utf-8', newline='').write(s)
+
           # Sanity checks
           checks = {
               'scripts/Makefile.lib': 'In-tree builds also need the local source/object dirs',
@@ -185,6 +214,8 @@ jobs:
               'fs/namespace.c': 'int path_umount(struct path *path, int flags)',
               'fs/internal.h': 'int path_umount(struct path *path, int flags);',
               'include/linux/seccomp.h': 'atomic_t filter_count;',
+              'KernelSU-Next/kernel/runtime/ksud_integration.c':
+                  'atomic_cmpxchg(&first_zygote, 1, 0) == 1',
           }
           for path, needle in checks.items():
               if needle not in read(path):
@@ -215,7 +246,13 @@ jobs:
           check 'task_security_struct[[:space:]]+\*selinux_cred' security/selinux/include/objsec.h
           check 'In-tree builds also need the local source/object dirs' scripts/Makefile.lib
           check 'warning=no-file-changed' kernel/gen_kheaders.sh
-          echo "all KSU 4.19 backports are in place; KSU Kbuild will not patch sources late"
+          check 'atomic_t first_zygote = ATOMIC_INIT\(1\)' KernelSU-Next/kernel/runtime/ksud_integration.c
+          check 'atomic_cmpxchg\(&first_zygote, 1, 0\) == 1' KernelSU-Next/kernel/runtime/ksud_integration.c
+          if grep -q 'first_zygote = false' KernelSU-Next/kernel/runtime/ksud_integration.c; then
+            echo "::error::old first_zygote assignment still present in ksud_integration.c"
+            exit 1
+          fi
+          echo "all KSU 4.19 backports and the first_zygote race fix are in place"
 
       - name: 生成配置
         run: |
