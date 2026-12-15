@@ -1,3 +1,8 @@
+# KSU Next 4.19 / umi / LineageOS 24 单遍构建
+# Makefile.lib 本地头路径、gen_kheaders tar、KSU 的 path_umount/can_umount、
+# fs/internal.h 声明、seccomp.h filter_count 都在“修补内核树”步骤中预先打好，
+# 并由“校验补丁生效”确认，不依赖 KSU Kbuild 在编译后期再改源码。
+
 name: 编译 KSU Next 内核（小米10 / umi / LineageOS 24）
 
 on:
@@ -52,12 +57,21 @@ jobs:
           ls -ld drivers/kernelsu
           grep -n "kernelsu" drivers/Makefile drivers/Kconfig
 
-      - name: 修补内核树（4.19 树内构建兼容）
+      - name: 修补内核树（4.19 树内构建 + KSU 兼容补丁）
         run: |
           cd kernel
           python3 - <<'PY'
+          import re
+
+          def read(p):
+              return open(p, encoding='utf-8').read()
+
+          def write(p, s):
+              open(p, 'w', encoding='utf-8').write(s)
+
+          # 1) scripts/Makefile.lib: add local source/object include dirs for in-tree builds.
           p = 'scripts/Makefile.lib'
-          s = open(p, encoding='utf-8').read()
+          s = read(p)
           old = """ifeq ($(KBUILD_EXTMOD),)
           ifneq ($(KBUILD_SRC),)
 
@@ -67,26 +81,135 @@ jobs:
           endif
           endif"""
           new = """ifeq ($(KBUILD_EXTMOD),)
-          # 树内构建也补上本目录搜索路径；clk-debug.c 的 #include "./trace.h" 需要它
+          # In-tree builds also need the local source/object dirs. Trace headers such as
+          # drivers/clk/qcom/clk-debug.c -> ./trace.h rely on this include path.
           _c_flags   += -I $(srctree)/$(src) -I $(objtree)/$(obj)
           _a_flags   += -I $(srctree)/$(src) -I $(objtree)/$(obj)
           _cpp_flags += -I $(srctree)/$(src) -I $(objtree)/$(obj)
           endif"""
           if old not in s:
-              raise SystemExit("scripts/Makefile.lib: 找不到 KBUILD_SRC 块")
-          s = s.replace(old, new, 1)
-          open(p, 'w', encoding='utf-8').write(s)
+              raise SystemExit('scripts/Makefile.lib: expected KBUILD_SRC block not found')
+          write(p, s.replace(old, new, 1))
 
+          # 2) kernel/gen_kheaders.sh: tar can return 1 when files change while reading.
           p = 'kernel/gen_kheaders.sh'
-          s = open(p, encoding='utf-8').read()
+          s = read(p)
           old = 'tar -Jcf $tarfile -C $cpio_dir/ . > /dev/null\n'
           new = 'tar --warning=no-file-changed -Jcf $tarfile -C $cpio_dir/ . > /dev/null || true\n'
           if old not in s:
-              raise SystemExit("kernel/gen_kheaders.sh: 找不到 tar 行")
-          s = s.replace(old, new, 1)
-          open(p, 'w', encoding='utf-8').write(s)
-          print("kernel tree patched")
+              raise SystemExit('kernel/gen_kheaders.sh: tar line not found')
+          write(p, s.replace(old, new, 1))
+
+          # 3) fs/namespace.c: KSU 4.19 path_umount backport (same code KSU's Kbuild inserts).
+          p = 'fs/namespace.c'
+          s = read(p)
+          anchor = 'static bool is_mnt_ns_file(struct dentry *dentry)'
+          if anchor not in s:
+              raise SystemExit('fs/namespace.c: is_mnt_ns_file not found')
+          can = "\n".join([
+              'static int can_umount(const struct path *path, int flags)',
+              '{',
+              '\tstruct mount *mnt = real_mount(path->mnt);',
+              '\tif (flags & ~(MNT_FORCE | MNT_DETACH | MNT_EXPIRE | UMOUNT_NOFOLLOW))',
+              '\t\treturn -EINVAL;',
+              '\tif (!may_mount())',
+              '\t\treturn -EPERM;',
+              '\tif (path->dentry != path->mnt->mnt_root)',
+              '\t\treturn -EINVAL;',
+              '\tif (!check_mnt(mnt))',
+              '\t\treturn -EINVAL;',
+              '\tif (mnt->mnt.mnt_flags & MNT_LOCKED)',
+              '\t\treturn -EINVAL;',
+              '\tif (flags & MNT_FORCE && !capable(CAP_SYS_ADMIN))',
+              '\t\treturn -EPERM;',
+              '\treturn 0;',
+              '}',
+              '',
+          ]) + "\n"
+          pum = "\n".join([
+              'int path_umount(struct path *path, int flags)',
+              '{',
+              '\tstruct mount *mnt = real_mount(path->mnt);',
+              '\tint ret;',
+              '',
+              '\tret = can_umount(path, flags);',
+              '\tif (!ret)',
+              '\t\tret = do_umount(mnt, flags);',
+              '\tdput(path->dentry);',
+              '\tmntput_no_expire(mnt);',
+              '\treturn ret;',
+              '}',
+              '',
+          ]) + "\n"
+          if not re.search(r'(?m)^static int can_umount\b', s):
+              s = s.replace(anchor, can + anchor, 1)
+          if not re.search(r'(?m)^int path_umount\b', s):
+              s = s.replace(anchor, pum + anchor, 1)
+          write(p, s)
+
+          # 4) fs/internal.h: declaration used by KSU and the kernel.
+          p = 'fs/internal.h'
+          s = read(p)
+          if not re.search(r'(?m)^int path_umount\b', s):
+              anchor = 'extern void __init mnt_init(void);\n'
+              if anchor not in s:
+                  raise SystemExit('fs/internal.h: mnt_init declaration not found')
+              s = s.replace(anchor, anchor + 'int path_umount(struct path *path, int flags);\n', 1)
+          write(p, s)
+
+          # 5) include/linux/seccomp.h: filter_count field needed by KSU seccomp compat.
+          p = 'include/linux/seccomp.h'
+          s = read(p)
+          if 'atomic_t filter_count;' not in s:
+              inc = '#include <linux/thread_info.h>\n'
+              if inc not in s:
+                  raise SystemExit('include/linux/seccomp.h: thread_info include not found')
+              if '#include <linux/atomic.h>' not in s:
+                  s = s.replace(inc, inc + '#include <linux/atomic.h>\n', 1)
+              mode = '\tint mode;\n'
+              if mode not in s:
+                  raise SystemExit('include/linux/seccomp.h: int mode field not found')
+              s = s.replace(mode, '\tint mode;\n\tatomic_t filter_count;\n', 1)
+          write(p, s)
+
+          # Sanity checks
+          checks = {
+              'scripts/Makefile.lib': 'In-tree builds also need the local source/object dirs',
+              'kernel/gen_kheaders.sh': 'warning=no-file-changed',
+              'fs/namespace.c': 'int path_umount(struct path *path, int flags)',
+              'fs/internal.h': 'int path_umount(struct path *path, int flags);',
+              'include/linux/seccomp.h': 'atomic_t filter_count;',
+          }
+          for path, needle in checks.items():
+              if needle not in read(path):
+                  raise SystemExit(f'sanity check failed: {path}')
+          print('kernel tree patches applied and verified')
           PY
+
+      - name: 校验补丁生效（编译前确认 KSU Kbuild 不会再晚期改源码）
+        run: |
+          cd kernel
+          set -e
+          check() {
+            grep -Eq "$1" "$2" || {
+              echo "::error::missing pattern [$1] in $2"
+              exit 1
+            }
+          }
+          check '^static int can_umount' fs/namespace.c
+          check '^int path_umount' fs/namespace.c
+          check '^int path_umount' fs/internal.h
+          check 'atomic_t filter_count;' include/linux/seccomp.h
+          check '#include <linux/atomic.h>' include/linux/seccomp.h
+          check 'selinux_inode\(inode\)' security/selinux/hooks.c
+          check 'selinux_cred\(.*\)' security/selinux/hooks.c
+          check 'selinux_inode\(inode\)' security/selinux/selinuxfs.c
+          check 'selinux_cred' security/selinux/xfrm.c
+          check 'selinux_inode' security/selinux/include/objsec.h
+          check 'task_security_struct[[:space:]]+\*selinux_cred' security/selinux/include/objsec.h
+          check 'In-tree builds also need the local source/object dirs' scripts/Makefile.lib
+          check 'warning=no-file-changed' kernel/gen_kheaders.sh
+          echo "all KSU 4.19 backports are in place; KSU Kbuild will not patch sources late"
 
       - name: 生成配置
         run: |
@@ -97,11 +220,11 @@ jobs:
             arch/arm64/configs/vendor/debugfs.config \
             arch/arm64/configs/vendor/xiaomi/sm8250-common.config \
             arch/arm64/configs/vendor/xiaomi/umi.config
-          # KSU：4.19 非 GKI 但内核本身支持 kprobes（HAVE_KPROBES=y、MODULES=y，
+          # KSU：4.19 非 GKI，但本内核支持 kprobes（HAVE_KPROBES=y、MODULES=y、
           # KALLSYMS_ALL=y）。syscall-table 模式只替换 execve/execveat/faccessat/
-          # newfstatat，缺少 ksud 启动所需的 init.rc read/fstat 钩子和 init→zygote
-          # 的 ksud 集成；4.19 的 sys_call_table 还是 2MB 段映射，补丁也会失败。
-          # 因此这里开启 KPROBES/KRETPROBES，选用上游完整的 kprobe+tracepoint 模式。
+          # newfstatat，缺少 ksud 所需的 init.rc read/fstat 钩子和 init→zygote 集成；
+          # 4.19 的 sys_call_table 还是 2MB 段映射，补丁也会失败。改用上游完整的
+          # kprobe+tracepoint 模式。
           ./scripts/config --file .config \
             -e KSU \
             -e KPROBES \
@@ -131,8 +254,7 @@ jobs:
       - name: 编译 Image
         run: |
           cd kernel
-          # 编译输出写进文件，不走管道：管道被提前关闭时 clang 会报
-          # "LLVM ERROR: IO failure on output stream: Broken pipe" 直接中断构建
+          # 输出写文件，不走管道：管道提前关闭时 clang 会报 Broken pipe 并中断
           if ! make ARCH=arm64 LLVM=1 LOCALVERSION="-g6b34d2476532" \
                -j"$(nproc)" Image > build.log 2>&1; then
             echo "===== 编译失败：错误行汇总 ====="
