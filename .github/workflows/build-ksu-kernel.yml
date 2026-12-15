@@ -1,17 +1,20 @@
-# KSU Next 4.19 / umi / LineageOS 24 单遍构建
+# KSU Next 4.19 / umi / LineageOS 24 单遍构建（v3.4.2 / UAPI 5）
+# KSU 源码锁定 legacy 分支 465490a2：v3.4.2 管理器对应的最后一个 UAPI 5 提交。
+# 这个提交按 commit count 算出的版本是 33314，这里用 KSU_VERSION_OVERRIDE=33355
+# 和 KSU_VERSION_TAG_OVERRIDE=v3.4.2 对齐 v3.4.2 管理器。
 # Makefile.lib 本地头路径、gen_kheaders tar、KSU 的 path_umount/can_umount、
 # fs/internal.h 声明、seccomp.h filter_count 都在“修补内核树”步骤中预先打好，
 # 并由“校验补丁生效”确认，不依赖 KSU Kbuild 在编译后期再改源码。
 
-name: 编译 KSU Next 内核（小米10 / umi / LineageOS 24）
+name: 编译 KSU Next 内核（小米10 / umi / LineageOS 24 · v3.4.2）
 
 on:
   workflow_dispatch:
     inputs:
       ksu_tag:
-        description: "KernelSU Next 标签（4.19 非 GKI 必须用 legacy 版）"
+        description: "KernelSU Next legacy 提交（v3.4.2 对应 UAPI 5，默认 465490a2）"
         required: true
-        default: "v3.4.0-legacy"
+        default: "465490a2"
       disable_lto:
         description: "关闭 LTO（省内存；runner 内存不够时勾选）"
         required: false
@@ -56,6 +59,9 @@ jobs:
             | bash -s "${{ inputs.ksu_tag }}"
           ls -ld drivers/kernelsu
           grep -n "kernelsu" drivers/Makefile drivers/Kconfig
+          echo "KSU source commit: $(git -C KernelSU-Next rev-parse --short=10 HEAD)"
+          grep -q "#define KERNEL_SU_UAPI_VERSION 5" KernelSU-Next/uapi/supercall.h
+          grep -n "KERNEL_SU_UAPI_VERSION" KernelSU-Next/uapi/supercall.h | head -3
 
       - name: 修补内核树（4.19 树内构建 + KSU 兼容补丁）
         run: |
@@ -251,11 +257,15 @@ jobs:
           fi
           grep -E "^CONFIG_(KSU|LOCALVERSION|LTO_CLANG|KALLSYMS_ALL|MODULES|KPROBES|KRETPROBES)" .config
 
+      - name: 保存构建配置副本
+        run: cp kernel/.config kernel/build-config.txt
+
       - name: 编译 Image
         run: |
           cd kernel
           # 输出写文件，不走管道：管道提前关闭时 clang 会报 Broken pipe 并中断
           if ! make ARCH=arm64 LLVM=1 LOCALVERSION="-g6b34d2476532" \
+               KSU_VERSION_OVERRIDE=33355 KSU_VERSION_TAG_OVERRIDE=v3.4.2 \
                -j"$(nproc)" Image > build.log 2>&1; then
             echo "===== 编译失败：错误行汇总 ====="
             grep -nE "error:|fatal error|Error [0-9]|undefined reference|No rule to make|not found" build.log | head -40 || true
@@ -264,6 +274,16 @@ jobs:
             exit 1
           fi
           tail -5 build.log
+
+      - name: 校验 KSU 版本 / 标签 / 钩子模式
+        run: |
+          cd kernel
+          grep -q "KernelSU-Next version override: 33355" build.log
+          grep -q "KernelSU-Next tag: v3.4.2" build.log
+          grep -q "KernelSU-Next: Hook mode: Kprobes" build.log
+          grep -q "KernelSU-Next Manager signature hash: 79e590113c4c4c0c222978e413a5faa801666957b1212a328e46c00c69821bf7" build.log
+          grep -q "#define KERNEL_SU_UAPI_VERSION 5" KernelSU-Next/uapi/supercall.h
+          echo "KSU v3.4.2 kernel check OK"
 
       - name: 校验版本串（必须与手机内核完全一致）
         run: |
@@ -280,10 +300,12 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: umi-ksu-next-kernel
+          name: umi-ksu-next-v342-kernel
           path: |
             kernel/arch/arm64/boot/Image
             kernel/.config
+            kernel/build-config.txt
             kernel/include/config/kernel.release
             kernel/build.log
+          include-hidden-files: true
           if-no-files-found: warn
